@@ -170,3 +170,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full dev setup.
 ## License
 
 GNU General Public License 3.0 — see [LICENSE](LICENSE).
+
+## Landing
+
+`main` lands only through the platform-tools Weaver root (Weaver project `platform-tools`). Never push `main` directly; the workspace pre-push guard refuses it.
