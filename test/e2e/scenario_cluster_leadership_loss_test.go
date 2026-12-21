@@ -47,8 +47,7 @@ func TestE2E_ClusterLeaderLossMidConcurrentJobs(t *testing.T) {
 	gh.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: jobs})
 
 	const replicas = 3
-	adminAddrs := PickAdminAddrs(t, replicas)
-	rc := NewRaftCluster(t, adminAddrs)
+	rc := NewRaftCluster(t, replicas)
 	harnesses := make([]*Harness, replicas)
 	for i := 0; i < replicas; i++ {
 		harnesses[i] = Start(t, Options{

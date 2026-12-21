@@ -127,6 +127,10 @@ type RaftCluster struct {
 	Transports []*raft.InmemTransport
 	Addrs      []raft.ServerAddress
 	Peers      []RaftPeerSpec
+	// AdminListeners[i] is bound to Peers[i].HTTPAddr and handed to
+	// replica i's orchestrator, so the address every peer forwards to
+	// is held from the moment it is chosen.
+	AdminListeners []net.Listener
 }
 
 // RaftPeerSpec is one entry in the shared peer list. The orchestrator
@@ -138,18 +142,16 @@ type RaftPeerSpec struct {
 	HTTPAddr string // 127.0.0.1:<adminPort> — used by Forwarder
 }
 
-// NewRaftCluster builds the shared transport network for n replicas.
-// Caller-supplied adminAddrs match each replica's expected admin
-// HTTPAddr so leader-endpoint resolution lines up with the harness's
-// pre-bound admin port. Order matters: adminAddrs[i] is the i-th
-// replica.
-func NewRaftCluster(t testing.TB, adminAddrs []string) *RaftCluster {
+// NewRaftCluster builds the shared transport network for n replicas
+// and binds each replica's admin listener, whose address becomes its
+// Peers[i].HTTPAddr for leader-endpoint resolution.
+func NewRaftCluster(t testing.TB, n int) *RaftCluster {
 	t.Helper()
-	n := len(adminAddrs)
 	rc := &RaftCluster{
-		Transports: make([]*raft.InmemTransport, n),
-		Addrs:      make([]raft.ServerAddress, n),
-		Peers:      make([]RaftPeerSpec, n),
+		Transports:     make([]*raft.InmemTransport, n),
+		Addrs:          make([]raft.ServerAddress, n),
+		Peers:          make([]RaftPeerSpec, n),
+		AdminListeners: make([]net.Listener, n),
 	}
 	for i := 0; i < n; i++ {
 		addr, tr := raft.NewInmemTransport("")
@@ -165,10 +167,11 @@ func NewRaftCluster(t testing.TB, adminAddrs []string) *RaftCluster {
 		}
 	}
 	for i := 0; i < n; i++ {
+		rc.AdminListeners[i] = listenLocal(t)
 		rc.Peers[i] = RaftPeerSpec{
 			NodeID:   "replica-" + strconv.Itoa(i),
 			RaftAddr: string(rc.Addrs[i]),
-			HTTPAddr: adminAddrs[i],
+			HTTPAddr: rc.AdminListeners[i].Addr().String(),
 		}
 	}
 	return rc
@@ -216,25 +219,20 @@ func Start(t testing.TB, opts Options) *Harness {
 		}
 	}
 
-	// Pre-bind two ports so we know where to point readiness probes
-	// and admin client traffic. There's a tiny TOCTOU race between
-	// closing the probe listener and the orchestrator binding — small
-	// enough not to matter in a single-process test runner.
-	var (
-		obsAddr   string
-		adminAddr string
-	)
+	// Bind both ports here and hand the open listeners to the
+	// orchestrator: a port that is never released cannot be taken by
+	// another socket (a parallel test's listener or the ephemeral local
+	// port of any outbound connection) before the orchestrator serves.
+	obsLn := listenLocal(t)
+	var adminLn net.Listener
 	if opts.RaftCluster != nil {
-		// In raft mode the admin port must match the peer list the
-		// shared RaftCluster already committed to — the test scenario
-		// builds the cluster with each replica's adminAddr declared
-		// upfront, then we just look it up here.
-		adminAddr = opts.RaftCluster.Peers[opts.ReplicaIndex].HTTPAddr
-		obsAddr = pickAddr(t)
+		// In raft mode the admin listener is the one the shared
+		// RaftCluster bound when it committed to the peer list.
+		adminLn = opts.RaftCluster.AdminListeners[opts.ReplicaIndex]
 	} else {
-		obsAddr = pickAddr(t)
-		adminAddr = pickAddr(t)
+		adminLn = listenLocal(t)
 	}
+	obsAddr, adminAddr := obsLn.Addr().String(), adminLn.Addr().String()
 
 	cv := configValues{
 		ProxmoxURL:           proxmox.URL,
@@ -333,6 +331,9 @@ func Start(t testing.TB, opts Options) *Harness {
 			AuthOverride:  auth,
 			RaftTransport: raftTransport,
 			RaftLocalAddr: raftLocalAddr,
+
+			ObservabilityListener: obsLn,
+			AdminListener:         adminLn,
 		})
 	}()
 
@@ -422,29 +423,15 @@ func (h *Harness) AdminRequest(t testing.TB, method, path string, body io.Reader
 // Helpers
 // ---------------------------------------------------------------------------
 
-// pickAddr returns "127.0.0.1:N" with a port the OS just told us is
-// free. There's a TOCTOU race: another process could grab the port
-// between the close and the orchestrator's listen. In a single-process
-// test runner that's vanishingly rare.
-func pickAddr(t testing.TB) string {
+// listenLocal binds 127.0.0.1:0 and keeps the listener open; the
+// orchestrator it is handed to serves on it and closes it. The cleanup
+// closes it if the test fails before then (a second Close is harmless).
+func listenLocal(t testing.TB) net.Listener {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
-}
-
-// PickAdminAddrs returns n free 127.0.0.1 ports — used by raft cluster
-// tests that need to commit to each replica's admin address before
-// any harness has started.
-func PickAdminAddrs(t testing.TB, n int) []string {
-	t.Helper()
-	out := make([]string, n)
-	for i := 0; i < n; i++ {
-		out[i] = pickAddr(t)
-	}
-	return out
+	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
 type configValues struct {

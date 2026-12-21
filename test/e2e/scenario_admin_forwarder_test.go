@@ -32,8 +32,7 @@ func TestE2E_AdminForwarderRoutesFollowerToLeader(t *testing.T) {
 	})
 
 	const replicas = 2
-	adminAddrs := PickAdminAddrs(t, replicas)
-	rc := NewRaftCluster(t, adminAddrs)
+	rc := NewRaftCluster(t, replicas)
 
 	harnesses := make([]*Harness, replicas)
 	for i := 0; i < replicas; i++ {

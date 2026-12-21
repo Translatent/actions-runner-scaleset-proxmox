@@ -35,8 +35,7 @@ func TestE2E_ClusterElectsSingleLeader(t *testing.T) {
 	})
 
 	const replicas = 2
-	adminAddrs := PickAdminAddrs(t, replicas)
-	rc := NewRaftCluster(t, adminAddrs)
+	rc := NewRaftCluster(t, replicas)
 
 	harnesses := make([]*Harness, replicas)
 	for i := 0; i < replicas; i++ {
@@ -130,8 +129,7 @@ func TestE2E_ClusterLeaderTakeover(t *testing.T) {
 	// can't elect a new leader after one is killed (quorum = 2 of 2,
 	// only 1 voter remains), so the takeover scenario uses 3.
 	const replicas = 3
-	adminAddrs := PickAdminAddrs(t, replicas)
-	rc := NewRaftCluster(t, adminAddrs)
+	rc := NewRaftCluster(t, replicas)
 
 	harnesses := make([]*Harness, replicas)
 	for i := 0; i < replicas; i++ {

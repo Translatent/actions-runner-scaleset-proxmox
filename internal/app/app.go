@@ -71,6 +71,14 @@ type Options struct {
 	// point the orchestrator at fake GitHub servers without minting
 	// real credentials.
 	AuthOverride githubauth.Auth
+
+	// ObservabilityListener and AdminListener, when non-nil, replace
+	// binding cfg.Observability.HTTPAddr and cfg.AdminAPI.HTTPAddr: a
+	// caller (notably the e2e harness, on 127.0.0.1:0) that bound them
+	// owns the ports from the start. The config addresses must still
+	// name them. Run closes both when it returns. Nil in production.
+	ObservabilityListener net.Listener
+	AdminListener         net.Listener
 }
 
 // ReapOrphanDisksOptions configures the bounded CLI dry-run entrypoint.
@@ -124,6 +132,13 @@ func ReapOrphanDisks(ctx context.Context, opts ReapOrphanDisksOptions) (diskreap
 //
 //nolint:contextcheck // tracer/shutdown defers deliberately use fresh contexts; see in-body comments
 func Run(ctx context.Context, opts Options) error {
+	// The servers close the listeners they serve on; this covers every
+	// earlier return. A second Close is harmless.
+	for _, ln := range []net.Listener{opts.ObservabilityListener, opts.AdminListener} {
+		if ln != nil {
+			defer func() { _ = ln.Close() }()
+		}
+	}
 	cfg, err := config.Load(opts.ConfigPath)
 	if err != nil {
 		return err
@@ -369,8 +384,13 @@ func Run(ctx context.Context, opts Options) error {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	g2, ctx2g := errgroup.WithContext(ctx2)
-	g2.Go(func() error { return observability.Serve(ctx2g, cfg.Observability.HTTPAddr, reg, health, log) })
-	g2.Go(func() error { return admin.Serve(ctx2g) })
+	g2.Go(func() error {
+		if opts.ObservabilityListener != nil {
+			return observability.ServeOn(ctx2g, opts.ObservabilityListener, reg, health, log)
+		}
+		return observability.Serve(ctx2g, cfg.Observability.HTTPAddr, reg, health, log)
+	})
+	g2.Go(func() error { return admin.ServeOn(ctx2g, opts.AdminListener) })
 	g2.Go(func() error { return runHealthRefresher(ctx2g, sharedProv, health, log) })
 
 	log.Info("scaleset running", "cluster_mode", cfg.Cluster.Mode)

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -757,6 +758,106 @@ func TestServe_NoAddrIsNoOp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	require.NoError(t, s.Serve(ctx))
+}
+
+// TestServeOn_OwnsCallerListener pins ServeOn's contract: it serves on the
+// caller's listener and closes it on every return, so a caller that bound
+// 127.0.0.1:0 holds the port until the server takes it and never leaks it.
+func TestServeOn_OwnsCallerListener(t *testing.T) {
+	t.Parallel()
+	listen := func(t *testing.T) net.Listener {
+		t.Helper()
+		l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		return l
+	}
+	newServerCfg := func(t *testing.T, cfg Config) *Server {
+		t.Helper()
+		s, err := New(cfg, func() pool.Manager { return &fakePool{} },
+			nil, AlwaysLeader{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		require.NoError(t, err)
+		return s
+	}
+	newServer := func(t *testing.T, addr, secret string) *Server {
+		t.Helper()
+		return newServerCfg(t, Config{HTTPAddr: addr, SharedSecret: secret})
+	}
+	requireClosed := func(t *testing.T, l net.Listener) {
+		t.Helper()
+		require.ErrorIs(t, l.Close(), net.ErrClosed, "ServeOn must close the listener it was handed")
+	}
+
+	t.Run("serves, then closes on shutdown", func(t *testing.T) {
+		t.Parallel()
+		ln := listen(t)
+		s := newServer(t, ln.Addr().String(), "topsecret")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- s.ServeOn(ctx, ln) }()
+		// No readiness wait: the port was bound before ServeOn started.
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/admin/state", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer topsecret")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		cancel()
+		require.NoError(t, <-errCh)
+		requireClosed(t, ln)
+	})
+	t.Run("disabled: closes", func(t *testing.T) {
+		t.Parallel()
+		ln := listen(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		require.NoError(t, newServer(t, "", "").ServeOn(ctx, ln))
+		requireClosed(t, ln)
+	})
+	t.Run("missing secret: closes", func(t *testing.T) {
+		t.Parallel()
+		ln := listen(t)
+		require.Error(t, newServer(t, ln.Addr().String(), "").ServeOn(t.Context(), ln))
+		requireClosed(t, ln)
+	})
+	t.Run("unloadable certificate: closes", func(t *testing.T) {
+		t.Parallel()
+		// http.Server.ServeTLS returns on a certificate error before it
+		// takes the listener; ServeOn must still close it.
+		ln := listen(t)
+		missing := filepath.Join(t.TempDir(), "missing.pem")
+		s := newServerCfg(t, Config{
+			HTTPAddr: ln.Addr().String(), SharedSecret: "topsecret",
+			TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSCertFile: missing, TLSKeyFile: missing,
+		})
+		require.Error(t, s.ServeOn(t.Context(), ln))
+		requireClosed(t, ln)
+	})
+}
+
+// TestServe_ClosesSelfBoundListenerOnCertError: when Serve binds
+// cfg.HTTPAddr itself and http.Server.ServeTLS fails to load the
+// certificate, the port is released. A leaked listener would still
+// complete a TCP connect, so the dial must be refused.
+func TestServe_ClosesSelfBoundListenerOnCertError(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	s, err := New(Config{
+		HTTPAddr: "127.0.0.1:0", SharedSecret: "topsecret",
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSCertFile: missing, TLSKeyFile: missing,
+	}, func() pool.Manager { return &fakePool{} }, nil, AlwaysLeader{}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	require.NoError(t, err)
+
+	require.ErrorContains(t, s.Serve(t.Context()), "missing.pem")
+	m := regexp.MustCompile(`admin api listening \(tls\)" addr=(127\.0\.0\.1:[0-9]+)`).FindStringSubmatch(logs.String())
+	require.Len(t, m, 2, "bound address not logged: %s", logs.String())
+	conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", m[1])
+	if err == nil {
+		_ = conn.Close()
+	}
+	require.Error(t, err, "listener on %s still accepts after Serve returned", m[1])
 }
 
 // TestNew_RejectsMalformedTrustedProxyCIDR pins the fail-loud behaviour

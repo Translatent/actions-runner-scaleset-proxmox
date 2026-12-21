@@ -383,10 +383,22 @@ func (AlwaysLeader) Forward(_ http.ResponseWriter, _ *http.Request) {
 	panic("adminapi: AlwaysLeader.Forward called — middleware should never forward when always-leader")
 }
 
-// Serve runs the admin HTTP server until ctx is cancelled or it errors.
-// Returns nil on graceful shutdown.
+// Serve runs the admin HTTP server on cfg.HTTPAddr until ctx is
+// cancelled or it errors. Returns nil on graceful shutdown.
 func (s *Server) Serve(ctx context.Context) error {
+	return s.ServeOn(ctx, nil)
+}
+
+// ServeOn is Serve on a caller-bound listener (nil binds cfg.HTTPAddr).
+// A caller that binds 127.0.0.1:0 itself owns the port from the start,
+// so parallel tests never race another socket for it. The server owns
+// ln from here on and closes it on every return, including the ones
+// http.Server.ServeTLS makes before it takes the listener (a bad
+// certificate). A second Close is harmless.
+func (s *Server) ServeOn(ctx context.Context, ln net.Listener) error {
+	defer func() { closeListener(ln) }()
 	if s.cfg.HTTPAddr == "" {
+		closeListener(ln) // do not hold the port while idling
 		s.log.Info("admin api disabled (no http_addr configured)")
 		<-ctx.Done()
 		return nil
@@ -439,15 +451,23 @@ func (s *Server) Serve(ctx context.Context) error {
 		IdleTimeout:       60 * time.Second,
 		TLSConfig:         s.cfg.TLSConfig,
 	}
+	if ln == nil {
+		var lc net.ListenConfig
+		bound, err := lc.Listen(ctx, "tcp", s.cfg.HTTPAddr)
+		if err != nil {
+			return fmt.Errorf("admin listen %s: %w", s.cfg.HTTPAddr, err)
+		}
+		ln = bound
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		var err error
 		if s.cfg.TLSConfig != nil {
-			s.log.Info("admin api listening (tls)", "addr", s.cfg.HTTPAddr)
-			err = srv.ListenAndServeTLS(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+			s.log.Info("admin api listening (tls)", "addr", ln.Addr().String())
+			err = srv.ServeTLS(ln, s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
 		} else {
-			s.log.Info("admin api listening", "addr", s.cfg.HTTPAddr)
-			err = srv.ListenAndServe()
+			s.log.Info("admin api listening", "addr", ln.Addr().String())
+			err = srv.Serve(ln)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -473,6 +493,12 @@ func (s *Server) Serve(ctx context.Context) error {
 		return srv.Shutdown(shutdownCtx) //nolint:contextcheck // see comment above
 	case err := <-errCh:
 		return err
+	}
+}
+
+func closeListener(ln net.Listener) {
+	if ln != nil {
+		_ = ln.Close()
 	}
 }
 
