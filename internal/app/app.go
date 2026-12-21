@@ -825,7 +825,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		ScaleSetID: rss.ID,
 		MaxRunners: entry.MaxConcurrentRunners,
 		Logger:     log,
-	})
+	}, listener.WithMetricsRecorder(listenerMetrics{metrics: metrics, scaleSet: entry.Name}))
 	if err != nil {
 		return fmt.Errorf("build listener: %w", err)
 	}

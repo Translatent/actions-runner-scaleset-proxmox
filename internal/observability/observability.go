@@ -127,6 +127,13 @@ type Metrics struct {
 	// panic in a clone/destroy/boot path can leak a Proxmox VM
 	// (and historically did, before the allocMu defer fix).
 	PanicsRecovered *prometheus.CounterVec
+	// GitHubJobs and GitHubRunners are the scale set's statistics as
+	// GitHub reports them on every listener message. The scaler's desired
+	// count is GitHub's assigned-job count, so a job GitHub never assigns
+	// to the scale set shows up here (available or acquired, assigned 0)
+	// and nowhere else.
+	GitHubJobs    *prometheus.GaugeVec
+	GitHubRunners *prometheus.GaugeVec
 }
 
 // ProxmoxOpUnknown is the fallback for off-list values of the
@@ -335,6 +342,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Namespace: ns, Name: "destroy_terminal_total",
 			Help: "Idempotent terminal destroy outcomes, partitioned by reason.",
 		}, []string{"scaleset", "reason"}),
+		GitHubJobs: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: ns, Name: "github_jobs",
+			Help: "Jobs GitHub reports for the scale set, by state (available, acquired, assigned, running); the desired runner count is the assigned count.",
+		}, []string{"scaleset", "state"}),
+		GitHubRunners: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: ns, Name: "github_runners",
+			Help: "Runners GitHub reports for the scale set, by state (registered, busy, idle).",
+		}, []string{"scaleset", "state"}),
 		PanicsRecovered: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: ns, Name: "panics_recovered_total",
 			Help: "Panics caught by the pool's async worker recover() guards, by operation. Non-zero rate indicates a real bug — alert on rate(panics_recovered_total[5m]) > 0.",
@@ -351,6 +366,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.PoolDestroyBacklogFull, m.PoolDestroyBacklogDepth,
 		m.DestroyTerminal,
 		m.PanicsRecovered,
+		m.GitHubJobs, m.GitHubRunners,
 		m.Leader,
 	)
 	return m

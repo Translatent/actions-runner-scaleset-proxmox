@@ -118,6 +118,8 @@ runner pool; the scaler receives clone-only ACLs on those template paths.
 
 `observability.http_addr` exposes `/metrics` (Prometheus), `/healthz`, and `/readyz` on every replica. Readiness is leader-aware: standbys are ready as long as Proxmox is reachable within the staleness window (so they can take over); leaders additionally require the scaleset listener to have connected and crash-recovery to have completed.
 
+`scaleset_github_jobs{scaleset,state}` (available, acquired, assigned, running) and `scaleset_github_runners{scaleset,state}` (registered, busy, idle) are the scale set's statistics as GitHub sends them with every listener message. The desired runner count is GitHub's assigned-job count, so a job that stays available or acquired while assigned is 0 has not been assigned to this scale set and nothing asks the pool for a runner. The gauges hold the last statistics received: read them together with `scaleset_listener_messages_total{type="desired_count"}`, which keeps rising while the listener is connected.
+
 OTLP/HTTP tracing is opt-in via `observability.tracing.endpoint`. When empty, instrumented code paths use the no-op tracer and pay zero overhead. `sample_ratio` accepts `[0.0, 1.0]`.
 
 ## Admin API
